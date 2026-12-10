@@ -1,403 +1,443 @@
-@echo off
-setlocal
-title Ollama Dual-Environment Control Panel
+#requires -Version 5.1
+<#
+AI MODEL ALL-IN-ONE DOWNLOADER + DOCKER / OLLAMA IMPORTER v5
+Windows PowerShell 5.1
+Model storage: user-selected drive and folder (default: <drive>:\OllamaModels)
+SwarmUI: host bind mount C:\SwarmUI-H3\Models -> /SwarmUI/Models; embedded backend is a Docker volume
+Docker: imports downloaded chat GGUFs into a persistent Ollama volume; no Compose YAML required
 
-set "OLLAMA_MANAGER_SELF=%~f0"
-set "OLLAMA_MANAGER_TEMP=%TEMP%\Ollama_Manager_%RANDOM%%RANDOM%.ps1"
+Safety:
+- Does not delete Docker containers, volumes, model files, or source files.
+- Does not overwrite existing downloads or Ollama models.
+- Resumable downloads are kept as .part files if interrupted.
+- Downloads only models explicitly identified as abliterated, uncensored, or unhinged.
+- Includes Qwen3.5 27B and 35B-A3B abliterated GGUFs, plus the explicitly
+  abliterated MiniMax H3 text encoder; standard H3 workflow files are excluded.
+- Imports downloaded abliterated/uncensored/unhinged chat GGUFs into Docker Ollama.
+- Verifies that Ollama's /root/.ollama path is backed by a Docker mount before writing.
+- Keeps the MiniMax H3 text encoder in the SwarmUI host folder (not Ollama).
+- Pulls the additional approved Llama3 uncensored model directly into Docker Ollama.
+#>
 
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:OLLAMA_MANAGER_SELF; $t=$env:OLLAMA_MANAGER_TEMP; $a=[IO.File]::ReadAllLines($p); $m='#=== POWERSHELL SCRIPT START ==='; $i=[Array]::IndexOf($a, $m); if($i -lt 0){Write-Error 'Embedded PowerShell section not found'; exit 1}; [IO.File]::WriteAllLines($t, $a[($i+1)..($a.Length-1)], (New-Object System.Text.UTF8Encoding($false)))"
+$ErrorActionPreference = "Continue"
 
-if errorlevel 1 (
-    echo Could not extract the embedded PowerShell script.
-    pause
-    exit /b 1
-)
+# Select a destination drive at runtime so this script works on different PCs.
+# The script itself can remain in the user's Downloads folder on C:.
+Write-Host "`nAvailable destination drives:" -ForegroundColor Cyan
+$AvailableDrives = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Za-z]:\\$' } | Sort-Object Name)
+if ($AvailableDrives.Count -eq 0) {
+    Write-Host "No filesystem drives were found." -ForegroundColor Red
+    exit 1
+}
+for ($i = 0; $i -lt $AvailableDrives.Count; $i++) {
+    $drive = $AvailableDrives[$i]
+    $freeText = ""
+    try {
+        $logicalDisk = Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive.Name) -ErrorAction Stop
+        if ($logicalDisk) { $freeText = "  (free: {0:N1} GB)" -f ($logicalDisk.FreeSpace / 1GB) }
+    } catch { }
+    Write-Host ("  [{0}] {1} {2}{3}" -f ($i + 1), $drive.Name, $drive.Root, $freeText)
+}
+$DriveChoice = Read-Host "Select destination drive number"
+$DriveIndex = 0
+if (-not [int]::TryParse($DriveChoice, [ref]$DriveIndex) -or $DriveIndex -lt 1 -or $DriveIndex -gt $AvailableDrives.Count) {
+    Write-Host "Invalid drive selection. Nothing was changed." -ForegroundColor Red
+    exit 1
+}
+$SelectedDrive = $AvailableDrives[$DriveIndex - 1]
+$RootFolderName = Read-Host "Model storage folder name on $($SelectedDrive.Name): [OllamaModels]"
+if ([string]::IsNullOrWhiteSpace($RootFolderName)) { $RootFolderName = "OllamaModels" }
+if ([System.IO.Path]::IsPathRooted($RootFolderName) -or $RootFolderName -match '[\\/:*?"<>|]') {
+    Write-Host "Enter a folder name only (for example OllamaModels), not a full path." -ForegroundColor Red
+    exit 1
+}
+$Root = Join-Path $SelectedDrive.Root $RootFolderName
+$DownloadRoot = Join-Path $Root "Models"
+$OrnithDir = Join-Path $DownloadRoot "Ornith"
+$HuihuiDir = Join-Path $DownloadRoot "Huihui"
+$OllamaContainer = $null
+$SwarmUIContainer = $null
+$SwarmUIContainerStatus = 'Not found'
 
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%OLLAMA_MANAGER_TEMP%"
-set "MANAGER_EXIT=%ERRORLEVEL%"
-del "%OLLAMA_MANAGER_TEMP%" >nul 2>&1
+# SwarmUI lives in a Docker container, but its Windows bind-mounted model
+# directory is selected independently from the GGUF/model storage drive.
+$SwarmRootChoice = Read-Host "SwarmUI Windows host folder [C:\SwarmUI-H3]"
+if ([string]::IsNullOrWhiteSpace($SwarmRootChoice)) { $SwarmRoot = "C:\SwarmUI-H3" } else { $SwarmRoot = $SwarmRootChoice.Trim('"') }
+$H3TextEncoderDir = Join-Path $SwarmRoot "Models\text_encoders"
 
-if not "%MANAGER_EXIT%"=="0" (
-    echo.
-    echo The Ollama control panel exited with an error.
-    pause
-)
-endlocal
-exit /b %MANAGER_EXIT%
+$DownloadResults = New-Object System.Collections.Generic.List[object]
+$OllamaResults = New-Object System.Collections.Generic.List[object]
+$OllamaMountSource = $null
+$OllamaMountDestination = $null
 
-#=== POWERSHELL SCRIPT START ===
-
-$ErrorActionPreference = 'Continue'
-$script:OllamaExe = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
-$script:DockerContainer = 'ollama'
-$script:WindowsModelFolder = $null
-$script:DockerModelFolder = $null
-
-if (-not (Test-Path -LiteralPath $script:OllamaExe)) {
-    $found = Get-Command ollama.exe -ErrorAction SilentlyContinue
-    if ($found) { $script:OllamaExe = $found.Source }
+function Write-Section {
+    param([string]$Title)
+    Write-Host ""
+    Write-Host ("=" * 72) -ForegroundColor DarkCyan
+    Write-Host $Title -ForegroundColor Cyan
+    Write-Host ("=" * 72) -ForegroundColor DarkCyan
 }
 
-$script:DockerExe = $null
-$dockerCommand = Get-Command docker.exe -ErrorAction SilentlyContinue
-if ($dockerCommand) { $script:DockerExe = $dockerCommand.Source }
-else {
-    $dockerCommand = Get-Command docker -ErrorAction SilentlyContinue
-    if ($dockerCommand) { $script:DockerExe = $dockerCommand.Source }
-}
-
-function Select-ModelFolder {
-    param([string]$EnvironmentName, [string]$DefaultPath)
-
-    Add-Type -AssemblyName System.Windows.Forms
-    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dialog.Description = "Choose the folder containing GGUF model files for $EnvironmentName Ollama."
-    $dialog.ShowNewFolderButton = $false
-
-    if ($DefaultPath -and (Test-Path -LiteralPath $DefaultPath -PathType Container)) {
-        $dialog.SelectedPath = $DefaultPath
-    }
-
-    Write-Host ''
-    Write-Host "Select the GGUF source folder for $EnvironmentName Ollama." -ForegroundColor Cyan
-    Write-Host 'You can browse to any drive (C:, D:, Z:, network drive, etc.).'
-    $result = $dialog.ShowDialog()
-    if ($result -eq [System.Windows.Forms.DialogResult]::OK -and (Test-Path -LiteralPath $dialog.SelectedPath -PathType Container)) {
-        return $dialog.SelectedPath
-    }
-    return $null
-}
-
-function Set-StartupFolders {
-    Write-Host ''
-    Write-Host 'Choose separate local GGUF source folders for each Ollama environment.'
-    Write-Host 'You may choose the same folder for both, or different drives/folders.'
-    $script:WindowsModelFolder = Select-ModelFolder 'Windows' "$env:USERPROFILE"
-    $script:DockerModelFolder = Select-ModelFolder 'Docker' 'Z:\AI\Models'
-
-    if (-not $script:WindowsModelFolder) {
-        Write-Host 'Windows local-import folder not selected. Windows registry pulls still work.' -ForegroundColor Yellow
-    }
-    if (-not $script:DockerModelFolder) {
-        Write-Host 'Docker local-import folder not selected. Docker registry pulls still work.' -ForegroundColor Yellow
+function Ensure-Directory {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
     }
 }
 
-function Show-Header {
-    Clear-Host
-    Write-Host ''
-    Write-Host '============================================' -ForegroundColor Green
-    Write-Host '     Ollama Dual-Environment Control Panel' -ForegroundColor Green
-    Write-Host '============================================' -ForegroundColor Green
-    Write-Host ''
+function Get-FileSizeText {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) { return ("{0:N2} GB" -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ("{0:N2} MB" -f ($Bytes / 1MB)) }
+    return ("{0:N0} bytes" -f $Bytes)
 }
 
-function Test-WindowsOllama { return (Test-Path -LiteralPath $script:OllamaExe) }
+function Download-ModelFile {
+    param(
+        [string]$Name,
+        [string]$Url,
+        [string]$Destination,
+        [string]$ExpectedSHA256 = ""
+    )
 
-function Test-DockerOllama {
-    if (-not $script:DockerExe) {
-        Write-Host 'Docker CLI was not found.' -ForegroundColor Red
-        return $false
-    }
-    $running = & $script:DockerExe inspect --format '{{.State.Running}}' $script:DockerContainer 2>&1
-    if ($LASTEXITCODE -ne 0 -or (($running | Out-String).Trim() -ne 'true')) {
-        Write-Host "Docker container '$script:DockerContainer' is not running or cannot be accessed." -ForegroundColor Red
-        Write-Host 'Make sure Docker Desktop is running and the Ollama container is started.' -ForegroundColor Yellow
-        return $false
-    }
-    return $true
-}
-
-function Show-Models {
-    param([string]$Target)
-    Write-Host ''
-    Write-Host "Installed $Target models:" -ForegroundColor Cyan
-    Write-Host '--------------------------------------------'
-    if ($Target -eq 'Windows') {
-        if (-not (Test-WindowsOllama)) {
-            Write-Host 'Native Windows Ollama is not installed.' -ForegroundColor Red
-            return
+    if (Test-Path -LiteralPath $Destination) {
+        $existing = Get-Item -LiteralPath $Destination
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedSHA256)) {
+            $existingHash = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($existingHash -ne $ExpectedSHA256.ToLowerInvariant()) {
+                Write-Host "[WARNING] Existing file failed SHA256 verification; it was NOT overwritten: $Destination" -ForegroundColor Red
+                $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Existing file failed SHA256; left untouched"; Path=$Destination; Size=(Get-FileSizeText $existing.Length) })
+                return
+            }
         }
-        & $script:OllamaExe list
-        if ($LASTEXITCODE -ne 0) { Write-Host 'Windows Ollama list failed.' -ForegroundColor Red }
-    }
-    else {
-        if (-not (Test-DockerOllama)) { return }
-        & $script:DockerExe exec $script:DockerContainer ollama list
-        if ($LASTEXITCODE -ne 0) { Write-Host 'Docker Ollama list failed.' -ForegroundColor Red }
-    }
-}
-
-function Get-ModelNames {
-    param([string]$Target)
-    if ($Target -eq 'Windows') {
-        if (-not (Test-WindowsOllama)) { throw 'Native Windows Ollama is not installed.' }
-        $output = & $script:OllamaExe list 2>&1
-        $code = $LASTEXITCODE
-    }
-    else {
-        if (-not (Test-DockerOllama)) { throw 'Docker Ollama is not available.' }
-        $output = & $script:DockerExe exec $script:DockerContainer ollama list 2>&1
-        $code = $LASTEXITCODE
-    }
-    if ($code -ne 0) { throw (($output | Out-String).Trim()) }
-    $names = @()
-    foreach ($line in $output) {
-        $lineText = "$line".Trim()
-        if ($lineText -and $lineText -notmatch '^NAME\s+') {
-            $first = ($lineText -split '\s+')[0]
-            if ($first -and $first -ne 'NAME') { $names += $first }
-        }
-    }
-    return $names
-}
-
-function Invoke-ModelAction {
-    param([string]$Target, [string]$Action, [string]$ModelName)
-    if ([string]::IsNullOrWhiteSpace($ModelName)) {
-        Write-Host 'No model name was supplied.' -ForegroundColor Red
-        return
-    }
-    if ($Target -eq 'Windows') {
-        if (-not (Test-WindowsOllama)) {
-            Write-Host 'Native Windows Ollama is not installed.' -ForegroundColor Red
-            return
-        }
-        & $script:OllamaExe $Action $ModelName
-        $code = $LASTEXITCODE
-    }
-    else {
-        if (-not (Test-DockerOllama)) { return }
-        & $script:DockerExe exec $script:DockerContainer ollama $Action $ModelName
-        $code = $LASTEXITCODE
-    }
-    if ($code -eq 0) {
-        Write-Host ''
-        Write-Host "SUCCESS: $Action $ModelName ($Target)" -ForegroundColor Green
-    }
-    else {
-        Write-Host ''
-        Write-Host "FAILED: $Action $ModelName ($Target), exit code $code" -ForegroundColor Red
-    }
-}
-
-function Import-LocalGguf {
-    param([string]$Target)
-    if ($Target -eq 'Windows') {
-        $folder = $script:WindowsModelFolder
-        if (-not (Test-WindowsOllama)) {
-            Write-Host 'Native Windows Ollama is not installed.' -ForegroundColor Red
-            return
-        }
-    }
-    else {
-        $folder = $script:DockerModelFolder
-        if (-not (Test-DockerOllama)) { return }
-    }
-
-    if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
-        Write-Host "No valid local GGUF folder is selected for $Target." -ForegroundColor Red
+        Write-Host "[SKIP] Already exists and passed checks: $Name ($(Get-FileSizeText $existing.Length))" -ForegroundColor Yellow
+        $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Already present"; Path=$Destination; Size=(Get-FileSizeText $existing.Length) })
         return
     }
 
-    $files = @(Get-ChildItem -LiteralPath $folder -Filter '*.gguf' -File -Recurse -ErrorAction SilentlyContinue | Sort-Object FullName)
-    if ($files.Count -eq 0) {
-        Write-Host "No .gguf files were found under $folder" -ForegroundColor Yellow
+    $part = "$Destination.part"
+    Write-Host "[DOWNLOAD] $Name" -ForegroundColor Cyan
+    Write-Host "           $Url"
+
+    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+        Write-Host "[ERROR] curl.exe is unavailable. Keeping any existing partial file." -ForegroundColor Red
+        $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Failed: curl.exe missing"; Path=$part; Size="" })
         return
     }
 
-    Write-Host ''
-    Write-Host "GGUF files found under $folder" -ForegroundColor Cyan
-    Write-Host '--------------------------------------------'
-    for ($i = 0; $i -lt $files.Count; $i++) {
-        $sizeGB = [math]::Round($files[$i].Length / 1GB, 2)
-        Write-Host ("[{0}] {1}  ({2} GB)" -f ($i + 1), $files[$i].FullName, $sizeGB)
+    # -C - resumes an existing .part file. Failed downloads remain available
+    # for a later rerun; the final filename is only created after success.
+    & curl.exe --location --fail --show-error --retry 5 --retry-delay 3 --retry-all-errors -C - --output $part $Url
+    $curlExit = $LASTEXITCODE
+
+    if ($curlExit -ne 0 -or -not (Test-Path -LiteralPath $part)) {
+        Write-Host "[FAILED] $Name (curl exit $curlExit). Partial data, if any, was retained." -ForegroundColor Red
+        $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Failed / partial retained"; Path=$part; Size="" })
+        return
     }
 
-    Write-Host ''
-    $selection = Read-Host 'Enter file number to import (or A for all, B to cancel)'
-    if ($selection -ieq 'B' -or [string]::IsNullOrWhiteSpace($selection)) { return }
+    $downloaded = Get-Item -LiteralPath $part
+    if ($downloaded.Length -lt 1MB) {
+        Write-Host "[FAILED] Download is unexpectedly small; retained .part for inspection." -ForegroundColor Red
+        $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Failed: file under 1 MB"; Path=$part; Size=(Get-FileSizeText $downloaded.Length) })
+        return
+    }
 
-    $selectedFiles = @()
-    if ($selection -ieq 'A') { $selectedFiles = $files }
-    else {
-        $number = 0
-        if (-not [int]::TryParse($selection, [ref]$number) -or $number -lt 1 -or $number -gt $files.Count) {
-            Write-Host 'Invalid file selection.' -ForegroundColor Red
+    # Verify checksum when a trusted SHA256 is supplied for this asset.
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedSHA256)) {
+        Write-Host "[VERIFY] SHA256: $Name" -ForegroundColor Cyan
+        $actualHash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $ExpectedSHA256.ToLowerInvariant()) {
+            Write-Host "[FAILED] SHA256 mismatch for $Name. Partial file retained: $part" -ForegroundColor Red
+            $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Failed: SHA256 mismatch; partial retained"; Path=$part; Size=(Get-FileSizeText $downloaded.Length) })
             return
         }
-        $selectedFiles = @($files[$number - 1])
     }
 
-    foreach ($file in $selectedFiles) {
-        Write-Host ''
-        Write-Host "Selected: $($file.FullName)" -ForegroundColor Yellow
-        $defaultTag = [IO.Path]::GetFileNameWithoutExtension($file.Name).ToLowerInvariant()
-        $defaultTag = ($defaultTag -replace '[^a-z0-9._-]', '-').Trim('-')
-        if ([string]::IsNullOrWhiteSpace($defaultTag)) { $defaultTag = 'local-gguf-model' }
-        $tag = Read-Host "Ollama model name/tag [$defaultTag]"
-        if ([string]::IsNullOrWhiteSpace($tag)) { $tag = $defaultTag }
+    # Never replace a file that appeared while the download was running.
+    if (Test-Path -LiteralPath $Destination) {
+        Write-Host "[SKIP] Destination appeared during download; keeping both files." -ForegroundColor Yellow
+        $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Destination appeared; partial retained"; Path=$part; Size=(Get-FileSizeText $downloaded.Length) })
+        return
+    }
 
-        $token = [guid]::NewGuid().ToString('N')
-        $hostModelfile = Join-Path $env:TEMP "Ollama-Import-$token.Modelfile"
+    Move-Item -LiteralPath $part -Destination $Destination
+    Write-Host "[OK] $Name ($(Get-FileSizeText $downloaded.Length))" -ForegroundColor Green
+    $DownloadResults.Add([pscustomobject]@{ Name=$Name; Status="Downloaded"; Path=$Destination; Size=(Get-FileSizeText $downloaded.Length) })
+}
 
-        try {
-            if ($Target -eq 'Windows') {
-                $escapedPath = $file.FullName.Replace('\', '/')
-                [IO.File]::WriteAllText($hostModelfile, "FROM $escapedPath`n", (New-Object System.Text.UTF8Encoding($false)))
-                Write-Host "Creating Windows Ollama model '$tag' from local GGUF..." -ForegroundColor Cyan
-                & $script:OllamaExe create $tag -f $hostModelfile
-                if ($LASTEXITCODE -ne 0) { throw "ollama create failed for '$tag'." }
-            }
-            else {
-                $containerGguf = "/tmp/ollama-import-$token.gguf"
-                $containerModelfile = "/tmp/ollama-import-$token.Modelfile"
-                Write-Host 'Copying GGUF into the Docker Ollama container. This may take a while...' -ForegroundColor Cyan
-                & $script:DockerExe cp $file.FullName "${script:DockerContainer}:$containerGguf"
-                if ($LASTEXITCODE -ne 0) { throw 'docker cp failed while copying the GGUF file.' }
+function Invoke-OllamaPull {
+    param([string]$Model)
 
-                [IO.File]::WriteAllText($hostModelfile, "FROM $containerGguf`n", (New-Object System.Text.UTF8Encoding($false)))
-                & $script:DockerExe cp $hostModelfile "${script:DockerContainer}:$containerModelfile"
-                if ($LASTEXITCODE -ne 0) { throw 'docker cp failed while copying the temporary Modelfile.' }
+    if (-not $script:OllamaAvailable -or -not $script:OllamaContainer) {
+        $OllamaResults.Add([pscustomobject]@{ Model=$Model; Status="FAILED: persistent Docker Ollama target unavailable" })
+        return
+    }
 
-                Write-Host "Creating Docker Ollama model '$tag' from local GGUF..." -ForegroundColor Cyan
-                & $script:DockerExe exec $script:DockerContainer ollama create $tag -f $containerModelfile
-                if ($LASTEXITCODE -ne 0) { throw "ollama create failed for '$tag'." }
-            }
-            Write-Host "SUCCESS: Imported '$($file.Name)' as '$tag' into $Target Ollama." -ForegroundColor Green
-        }
-        catch {
-            Write-Host "IMPORT FAILED: $($_.Exception.Message)" -ForegroundColor Red
-            Write-Host "Original file was not changed: $($file.FullName)" -ForegroundColor Yellow
-        }
-        finally {
-            Remove-Item -LiteralPath $hostModelfile -Force -ErrorAction SilentlyContinue
-            if ($Target -eq 'Docker' -and $containerGguf) {
-                & $script:DockerExe exec $script:DockerContainer sh -c "rm -f '$containerModelfile' '$containerGguf'" 2>$null | Out-Null
-            }
-        }
+    $listed = & docker exec $script:OllamaContainer ollama list 2>$null
+    $listExit = $LASTEXITCODE
+    if ($listExit -eq 0 -and (($listed -join "`n") -match [regex]::Escape($Model))) {
+        Write-Host "[SKIP] Ollama model already present: $Model" -ForegroundColor Yellow
+        $OllamaResults.Add([pscustomobject]@{ Model=$Model; Status="Already present" })
+        return
+    }
+
+    Write-Host "[OLLAMA PULL] $Model" -ForegroundColor Cyan
+    & docker exec $script:OllamaContainer ollama pull $Model
+    $pullExit = $LASTEXITCODE
+    if ($pullExit -eq 0) {
+        Write-Host "[OK] Ollama model ready: $Model" -ForegroundColor Green
+        $OllamaResults.Add([pscustomobject]@{ Model=$Model; Status="Pulled successfully into Docker Ollama" })
+    } else {
+        Write-Host "[FAILED] Ollama pull failed (exit $pullExit): $Model" -ForegroundColor Red
+        $OllamaResults.Add([pscustomobject]@{ Model=$Model; Status="Failed; rerun script to retry" })
     }
 }
 
-function Manage-Environment {
-    param([string]$Target)
-    while ($true) {
-        Show-Header
-        Write-Host "Environment: $Target" -ForegroundColor Yellow
-        if ($Target -eq 'Windows') {
-            Write-Host "Executable: $script:OllamaExe"
-            Write-Host "Local GGUF folder: $script:WindowsModelFolder" -ForegroundColor DarkGray
-        }
-        else {
-            Write-Host "Docker container: $script:DockerContainer"
-            Write-Host "Local GGUF folder: $script:DockerModelFolder" -ForegroundColor DarkGray
-        }
-        Show-Models $Target
+function Import-GgufToOllama {
+    param([string]$Name,[string]$SourcePath,[string]$ModelTag)
 
-        Write-Host ''
-        Write-Host '1. Pull a model from the Ollama registry'
-        Write-Host '2. Remove one model'
-        Write-Host '3. DELETE ALL models in this environment' -ForegroundColor Red
-        Write-Host '4. Refresh model list'
-        Write-Host '5. Import local GGUF model(s) from selected folder'
-        Write-Host '6. Change selected GGUF folder'
-        Write-Host '7. Back'
-        Write-Host ''
+    if (-not $script:OllamaAvailable -or -not $script:OllamaContainer) {
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status="FAILED: persistent Docker Ollama target unavailable" })
+        return
+    }
+    if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status="FAILED: source GGUF not found: $SourcePath" })
+        Write-Host "[IMPORT FAILED] Missing GGUF: $SourcePath" -ForegroundColor Red
+        return
+    }
 
-        $choice = Read-Host 'Choose 1-7'
-        if ($choice -eq '7') { return }
-        if ($choice -eq '4') { continue }
+    $listed = & docker exec $script:OllamaContainer ollama list 2>$null
+    if ($LASTEXITCODE -eq 0 -and (($listed -join "`n") -match [regex]::Escape($ModelTag))) {
+        Write-Host "[SKIP] Ollama model already present: $ModelTag" -ForegroundColor Yellow
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status="Already present; local GGUF not recopied" })
+        return
+    }
 
-        if ($choice -eq '6') {
-            if ($Target -eq 'Windows') {
-                $newFolder = Select-ModelFolder 'Windows' $script:WindowsModelFolder
-                if ($newFolder) { $script:WindowsModelFolder = $newFolder }
-            }
-            else {
-                $newFolder = Select-ModelFolder 'Docker' $script:DockerModelFolder
-                if ($newFolder) { $script:DockerModelFolder = $newFolder }
-            }
-            continue
-        }
-        if ($choice -eq '1') {
-            $model = Read-Host 'Enter exact Ollama model name to pull (or B to cancel)'
-            if ($model -and $model -ine 'B') {
-                Invoke-ModelAction $Target 'pull' $model
-                Read-Host 'Press Enter to continue' | Out-Null
-            }
-            continue
-        }
-        if ($choice -eq '5') {
-            Import-LocalGguf $Target
-            Read-Host 'Import process finished. Press Enter to continue' | Out-Null
-            continue
-        }
-        if ($choice -eq '2') {
-            $model = Read-Host 'Enter exact model name to remove (or B to cancel)'
-            if ($model -and $model -ine 'B') {
-                Write-Host ''
-                Write-Host "You are about to remove '$model' from $Target." -ForegroundColor Yellow
-                $confirm = Read-Host 'Type REMOVE to confirm'
-                if ($confirm -ceq 'REMOVE') { Invoke-ModelAction $Target 'rm' $model }
-                else { Write-Host 'Cancelled. No model was removed.' -ForegroundColor Yellow }
-                Read-Host 'Press Enter to continue' | Out-Null
-            }
-            continue
-        }
-        if ($choice -eq '3') {
-            Write-Host ''
-            Write-Host 'WARNING: THIS WILL REMOVE EVERY MODEL IN THIS ENVIRONMENT.' -ForegroundColor Red
-            Write-Host "Target environment: $Target" -ForegroundColor Yellow
-            Write-Host 'Docker containers and volumes will NOT be deleted.' -ForegroundColor Cyan
-            $confirm = Read-Host 'Type DELETE ALL to confirm'
-            if ($confirm -cne 'DELETE ALL') {
-                Write-Host 'Cancelled. No models were removed.' -ForegroundColor Yellow
-                Read-Host 'Press Enter to continue' | Out-Null
-                continue
-            }
-            try {
-                $models = @(Get-ModelNames $Target)
-                if ($models.Count -eq 0) { Write-Host 'No models found.' -ForegroundColor Yellow }
-                else {
-                    Write-Host "Found $($models.Count) model(s)." -ForegroundColor Yellow
-                    foreach ($model in $models) {
-                        Write-Host ''
-                        Write-Host "Removing $model ..." -ForegroundColor Yellow
-                        Invoke-ModelAction $Target 'rm' $model
-                    }
+    $sourceBytes = (Get-Item -LiteralPath $SourcePath).Length
+    $freeLine = & docker exec $script:OllamaContainer sh -lc "df -Pk /tmp | tail -n 1" 2>$null
+    $freeKb = 0L
+    if ($LASTEXITCODE -eq 0 -and $freeLine) {
+        $freeParts = ($freeLine -join ' ').Trim() -split '\s+'
+        if ($freeParts.Count -ge 4) { [void][long]::TryParse($freeParts[3], [ref]$freeKb) }
+    }
+    if ($freeKb -gt 0 -and ($freeKb * 1KB) -lt ($sourceBytes * 1.10)) {
+        $status = "FAILED: insufficient temporary Docker space; needs about {0:N1} GB free" -f (($sourceBytes * 1.10) / 1GB)
+        Write-Host "[IMPORT FAILED] $ModelTag - $status" -ForegroundColor Red
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status=$status })
+        return
+    }
+
+    $safeName = ($ModelTag -replace '[^a-zA-Z0-9._-]','_')
+    $containerGguf = "/tmp/$safeName.gguf"
+    $containerModelfile = "/tmp/Modelfile.$safeName"
+    $hostModelfile = Join-Path $env:TEMP ("Modelfile." + $safeName)
+    Write-Host "[IMPORT] $Name -> Docker Ollama model $ModelTag" -ForegroundColor Cyan
+    Write-Host "         Copying GGUF into container temporarily; Ollama will store its model in the persistent volume." -ForegroundColor DarkGray
+
+    & docker cp $SourcePath ("{0}:{1}" -f $script:OllamaContainer,$containerGguf)
+    if ($LASTEXITCODE -ne 0) {
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status="FAILED: docker cp of GGUF" })
+        Write-Host "[IMPORT FAILED] docker cp failed for $Name" -ForegroundColor Red
+        return
+    }
+
+    try {
+        Set-Content -LiteralPath $hostModelfile -Value ("FROM {0}" -f $containerGguf) -Encoding ASCII
+        & docker cp $hostModelfile ("{0}:{1}" -f $script:OllamaContainer,$containerModelfile)
+        if ($LASTEXITCODE -ne 0) { throw "Could not copy Modelfile into container." }
+        & docker exec $script:OllamaContainer ollama create $ModelTag -f $containerModelfile
+        if ($LASTEXITCODE -ne 0) { throw "ollama create returned exit code $LASTEXITCODE." }
+        Write-Host "[OK] Imported into persistent Docker Ollama: $ModelTag" -ForegroundColor Green
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status="Imported from local GGUF into Docker Ollama" })
+    } catch {
+        Write-Host "[IMPORT FAILED] $ModelTag : $($_.Exception.Message)" -ForegroundColor Red
+        $OllamaResults.Add([pscustomobject]@{ Model=$ModelTag; Status=("FAILED: " + $_.Exception.Message) })
+    } finally {
+        # The GGUF is removed from /tmp only after create attempt; Ollama's own model blobs remain in its volume.
+        & docker exec $script:OllamaContainer sh -lc ("rm -f '{0}' '{1}'" -f $containerGguf,$containerModelfile) 2>$null | Out-Null
+        Remove-Item -LiteralPath $hostModelfile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+Write-Section "PRE-FLIGHT"
+Write-Host "Model storage destination: $Root" -ForegroundColor Green
+Write-Host "SwarmUI Windows host folder: $SwarmRoot" -ForegroundColor Green
+Ensure-Directory $Root
+Ensure-Directory $DownloadRoot
+Ensure-Directory $OrnithDir
+Ensure-Directory $HuihuiDir
+Ensure-Directory $H3TextEncoderDir
+
+if (-not (Get-Command docker.exe -ErrorAction SilentlyContinue)) {
+    Write-Host "docker.exe was not found. Downloads will continue; Docker container operations will be skipped." -ForegroundColor Yellow
+    $script:OllamaAvailable = $false
+} else {
+    $dockerInfo = & docker info --format '{{.ServerVersion}}' 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Docker Engine is not reachable. Host downloads can continue, but Docker imports will be marked FAILED." -ForegroundColor Red
+        $script:OllamaAvailable = $false
+    } else {
+        $allContainers = @(& docker ps -a --format '{{.Names}}|{{.Image}}' 2>$null)
+        $ollamaCandidates = @()
+        foreach ($entry in $allContainers) {
+            $parts = $entry -split '\|', 2
+            if ($parts.Count -lt 2) { continue }
+            $containerName = $parts[0].Trim()
+            $containerImage = $parts[1].Trim()
+            if (($containerName + ' ' + $containerImage) -match '(?i)ollama') {
+                $state = & docker inspect $containerName --format '{{.State.Status}}' 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $ollamaCandidates += [pscustomobject]@{ Name=$containerName; Image=$containerImage; State=($state -join '').Trim() }
                 }
             }
-            catch { Write-Host "PURGE FAILED: $($_.Exception.Message)" -ForegroundColor Red }
-            Read-Host 'Purge attempt finished. Press Enter to continue' | Out-Null
-            continue
+            if (-not $script:SwarmUIContainer -and (($containerName + ' ' + $containerImage) -match '(?i)swarmui|swarm-ui')) {
+                $script:SwarmUIContainer = $containerName
+                $stateCheck = & docker inspect $containerName --format '{{.State.Status}}' 2>$null
+                if ($LASTEXITCODE -eq 0) { $script:SwarmUIContainerStatus = ($stateCheck -join '').Trim() }
+            }
         }
-        Write-Host 'Invalid selection.' -ForegroundColor Yellow
-        Start-Sleep -Milliseconds 700
+
+        $chosen = $ollamaCandidates | Where-Object { $_.State -eq 'running' } | Select-Object -First 1
+        if (-not $chosen) {
+            $stopped = $ollamaCandidates | Select-Object -First 1
+            if ($stopped) {
+                Write-Host "Found stopped Ollama container: $($stopped.Name)" -ForegroundColor Yellow
+                $startChoice = Read-Host "Start this existing container so models can be imported into Docker? (Y/N)"
+                if ($startChoice -match '(?i)^y(es)?$') {
+                    & docker start $stopped.Name | Out-Null
+                    if ($LASTEXITCODE -eq 0) {
+                        Start-Sleep -Seconds 4
+                        $chosen = [pscustomobject]@{ Name=$stopped.Name; Image=$stopped.Image; State='running' }
+                    } else { Write-Host "Could not start the existing Ollama container." -ForegroundColor Red }
+                }
+            }
+        }
+
+        if ($chosen) {
+            $script:OllamaContainer = $chosen.Name
+            Write-Host "Detected Ollama container: $($chosen.Name)" -ForegroundColor Green
+            $mountJson = & docker inspect $chosen.Name --format '{{json .Mounts}}' 2>$null
+            try { $mounts = @($mountJson | ConvertFrom-Json) } catch { $mounts = @() }
+            $ollamaMount = $mounts | Where-Object { $_.Destination -eq '/root/.ollama' -or $_.Destination -eq '/root/.ollama/models' } | Select-Object -First 1
+            if ($ollamaMount) {
+                $script:OllamaMountSource = $ollamaMount.Source
+                $script:OllamaMountDestination = $ollamaMount.Destination
+                $script:OllamaAvailable = $true
+                Write-Host "Persistent Ollama mount verified: $($ollamaMount.Source) -> $($ollamaMount.Destination)" -ForegroundColor Green
+            } else {
+                $script:OllamaAvailable = $false
+                Write-Host "SAFETY STOP: this container has no Docker mount at /root/.ollama or /root/.ollama/models." -ForegroundColor Red
+                Write-Host "No Ollama pull/import will run, to avoid filling a non-persistent container layer." -ForegroundColor Red
+            }
+        } else {
+            $script:OllamaAvailable = $false
+            Write-Host "No running Ollama container selected. Docker model operations will be marked FAILED, not silently skipped." -ForegroundColor Red
+        }
+        if ($script:SwarmUIContainer) {
+            Write-Host "Detected SwarmUI container: $script:SwarmUIContainer (state: $script:SwarmUIContainerStatus)" -ForegroundColor Green
+        }
     }
 }
 
-Set-StartupFolders
+Write-Section "ABLITERATED / UNCENSORED / UNHINGED GGUF DOWNLOADS"
+# Strict allowlist: every downloaded model below is explicitly labelled
+# abliterated or uncensored by its repository/model name.
+# Standard MiniMax H3 LoRA, VAEs, diffusion weights, and standard encoders
+# are intentionally excluded. The H3 encoder below is explicitly abliterated.
 
-while ($true) {
-    Show-Header
-    Write-Host '1. Native Windows Ollama'
-    Write-Host '2. Docker Ollama'
-    Write-Host '3. Exit'
-    Write-Host ''
-    $selection = Read-Host 'Choose 1-3'
-    if ($selection -eq '1') {
-        if (Test-WindowsOllama) { Manage-Environment 'Windows' }
-        else {
-            Write-Host ''
-            Write-Host 'Native Windows Ollama was not found.' -ForegroundColor Red
-            Write-Host 'Docker Ollama is still available through option 2.' -ForegroundColor Yellow
-            Read-Host 'Press Enter to continue' | Out-Null
-        }
+$downloads = @(
+    # Ornith 1.5 35B A3B UNCENSORED (Q4_K_M, approximately 21.7 GB)
+    [pscustomobject]@{
+        Name = "Ornith-1.5-35B-A3B-uncensored-Q4_K_M.gguf"
+        Url = "https://huggingface.co/ressl/Ornith-1.5-35B-A3B-uncensored-GGUF/resolve/main/Ornith-1.5-35B-A3B-uncensored-Q4_K_M.gguf"
+        Destination = (Join-Path $OrnithDir "Ornith-1.5-35B-A3B-uncensored-Q4_K_M.gguf")
+    },
+    [pscustomobject]@{
+        Name = "Ornith-1.5-9B-uncensored-Q4_K_M.gguf"
+        Url = "https://huggingface.co/ressl/Ornith-1.5-9B-uncensored-GGUF/resolve/main/Ornith-1.5-9B-uncensored-Q4_K_M.gguf"
+        Destination = (Join-Path $OrnithDir "Ornith-1.5-9B-uncensored-Q4_K_M.gguf")
+        ExpectedSHA256 = "8667140f96cbbe9f7e4716c1326a25dc5028d98e8994ebb9b38c91bf49380131"
+    },
+    [pscustomobject]@{
+        Name = "Ornith-9B-UD-Q4_K_M.gguf"
+        Url = "https://huggingface.co/YuYu1015/YuYu1015-Ornith-1.0-9B-abliterated-GGUF/resolve/main/Ornith-9B-UD-Q4_K_M.gguf"
+        Destination = (Join-Path $OrnithDir "Ornith-9B-UD-Q4_K_M.gguf")
+    },
+
+    # Qwen3.5 27B abliterated (Q4_K_M, approximately 16.5 GB)
+    [pscustomobject]@{
+        Name = "Huihui-Qwen3.5-27B-abliterated.Q4_K_M.gguf"
+        Url = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-27B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-27B-abliterated.Q4_K_M.gguf"
+        Destination = (Join-Path $HuihuiDir "Huihui-Qwen3.5-27B-abliterated.Q4_K_M.gguf")
+    },
+
+    # Qwen3.5 35B-A3B abliterated (Q4_K_M, approximately 21.2 GB)
+    [pscustomobject]@{
+        Name = "Huihui-Qwen3.5-35B-A3B-abliterated.Q4_K_M.gguf"
+        Url = "https://huggingface.co/mradermacher/Huihui-Qwen3.5-35B-A3B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-35B-A3B-abliterated.Q4_K_M.gguf"
+        Destination = (Join-Path $HuihuiDir "Huihui-Qwen3.5-35B-A3B-abliterated.Q4_K_M.gguf")
+    },
+
+    # Qwen3.5 9B abliterated
+    [pscustomobject]@{
+        Name = "Huihui-Qwen3.5-9B-abliterated-Q4_K_M.gguf"
+        Url = "https://huggingface.co/Abiray/Huihui-Qwen3.5-9B-abliterated-GGUF/resolve/main/Huihui-Qwen3.5-9B-abliterated-Q4_K_M.gguf"
+        Destination = (Join-Path $HuihuiDir "Huihui-Qwen3.5-9B-abliterated-Q4_K_M.gguf")
+    },
+
+    # Explicitly abliterated MiniMax H3 text encoder (standalone asset).
+    # This does not install the standard H3 diffusion/LoRA/VAE workflow.
+    [pscustomobject]@{
+        Name = "MiniMax-H3-TextEncoder-Qwen3VL-32B-abliterated-Q3_K_S_vis.gguf"
+        Url = "https://huggingface.co/pottokao/MiniMax-H3-TextEncoder-Qwen3VL-32B-abliterated-GGUF/resolve/main/MiniMax-H3-TextEncoder-Qwen3VL-32B-abliterated-Q3_K_S_vis.gguf"
+        Destination = (Join-Path $H3TextEncoderDir "MiniMax-H3-TextEncoder-Qwen3VL-32B-abliterated-Q3_K_S_vis.gguf")
     }
-    elseif ($selection -eq '2') { Manage-Environment 'Docker' }
-    elseif ($selection -eq '3') { exit 0 }
-    else {
-        Write-Host 'Invalid selection.' -ForegroundColor Yellow
-        Start-Sleep -Milliseconds 700
+)
+
+foreach ($item in $downloads) {
+    $hash = ""
+    if ($item.PSObject.Properties.Name -contains "ExpectedSHA256") {
+        $hash = $item.ExpectedSHA256
     }
+    Download-ModelFile -Name $item.Name -Url $item.Url -Destination $item.Destination -ExpectedSHA256 $hash
 }
+
+Write-Section "DOCKER OLLAMA IMPORTS"
+if ($script:OllamaAvailable) {
+    Write-Host "Target container: $script:OllamaContainer" -ForegroundColor Green
+    Write-Host "Persistent mount: $script:OllamaMountSource -> $script:OllamaMountDestination" -ForegroundColor Green
+
+    # Reuse the six locally downloaded chat GGUFs instead of downloading the same HF repositories again.
+    Import-GgufToOllama -Name "Ornith 1.5 35B A3B uncensored" -SourcePath (Join-Path $OrnithDir "Ornith-1.5-35B-A3B-uncensored-Q4_K_M.gguf") -ModelTag "ornith-1.5-35b-a3b-uncensored:q4_k_m"
+    Import-GgufToOllama -Name "Ornith 1.5 9B uncensored" -SourcePath (Join-Path $OrnithDir "Ornith-1.5-9B-uncensored-Q4_K_M.gguf") -ModelTag "ornith-1.5-9b-uncensored:q4_k_m"
+    Import-GgufToOllama -Name "Ornith 9B abliterated" -SourcePath (Join-Path $OrnithDir "Ornith-9B-UD-Q4_K_M.gguf") -ModelTag "ornith-9b-abliterated:ud-q4_k_m"
+    Import-GgufToOllama -Name "Qwen3.5 27B abliterated" -SourcePath (Join-Path $HuihuiDir "Huihui-Qwen3.5-27B-abliterated.Q4_K_M.gguf") -ModelTag "huihui-qwen3.5-27b-abliterated:q4_k_m"
+    Import-GgufToOllama -Name "Qwen3.5 35B-A3B abliterated" -SourcePath (Join-Path $HuihuiDir "Huihui-Qwen3.5-35B-A3B-abliterated.Q4_K_M.gguf") -ModelTag "huihui-qwen3.5-35b-a3b-abliterated:q4_k_m"
+    Import-GgufToOllama -Name "Qwen3.5 9B abliterated" -SourcePath (Join-Path $HuihuiDir "Huihui-Qwen3.5-9B-abliterated-Q4_K_M.gguf") -ModelTag "huihui-qwen3.5-9b-abliterated:q4_k_m"
+
+    # Additional approved uncensored chat model; pulled directly into the persistent Ollama volume.
+    Invoke-OllamaPull -Model "godmoded/llama3-lexi-uncensored:latest"
+
+    Write-Host "`nDocker Ollama verification (ollama list):" -ForegroundColor Cyan
+    & docker exec $script:OllamaContainer ollama list
+    if ($LASTEXITCODE -ne 0) { $OllamaResults.Add([pscustomobject]@{ Model="FINAL VERIFICATION"; Status="FAILED: ollama list returned an error" }) }
+} else {
+    $OllamaResults.Add([pscustomobject]@{ Model="ALL DOCKER IMPORTS"; Status="NOT RUN: no verified persistent Docker Ollama mount" })
+    Write-Host "Docker imports were not run. Host GGUF downloads remain in the selected folder; fix the Docker Ollama mount and rerun." -ForegroundColor Red
+}
+Write-Section "SUMMARY"
+Write-Host "`nGGUF downloads:" -ForegroundColor Cyan
+$DownloadResults | Format-Table -AutoSize
+
+Write-Host "`nOllama models:" -ForegroundColor Cyan
+$OllamaResults | Format-Table -AutoSize
+
+Write-Host ""
+Write-Host "Completed. Existing files/models were preserved; failed downloads retain .part files for resume." -ForegroundColor Green
+Write-Host "Model storage root: $Root" -ForegroundColor Cyan
+Write-Host "SwarmUI Windows host folder: $SwarmRoot" -ForegroundColor Cyan
+Write-Host "Abliterated/uncensored GGUF files are under: $DownloadRoot"
+Write-Host "Only the explicitly abliterated MiniMax H3 text encoder is installed; standard H3 workflow files are not downloaded."
+Write-Host "Chat GGUFs are imported into Docker Ollama only after verifying a persistent /root/.ollama Docker mount. AnythingLLM can access them through its Ollama provider."
+Write-Host "No Docker containers or volumes were created, deleted, or recreated. An existing stopped Ollama container may be started only after your confirmation. No Compose YAML is required."
